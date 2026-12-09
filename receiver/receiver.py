@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""KB Relay - récepteur Windows.
+
+Reçoit par Wi-Fi (TCP) les touches envoyées par l'app Android KB Relay et les
+injecte dans Windows avec SendInput, exactement comme un vrai clavier.
+
+Protocole (texte, une commande par ligne, UTF-8) :
+    client -> PC : AUTH <code>          doit être la première ligne
+    PC -> client : OK | NO | BUSY
+    client -> PC : D <keycode> <scancode>   touche enfoncée
+    client -> PC : U <keycode> <scancode>   touche relâchée
+    client -> PC : P                        ping (le PC répond P)
+    client -> PC : R                        relâcher toutes les touches
+
+<keycode> est le code Android (KeyEvent), <scancode> le code évdev Linux de la
+touche physique. On injecte des *scancodes* (position physique de la touche) :
+Windows applique alors lui-même la disposition du clavier (AZERTY, etc.).
+"""
+import argparse
+import ctypes
+import hmac
+import os
+import secrets
+import socket
+import sys
+import threading
+import time
+
+DEFAULT_PORT = 8765
+SOCKET_TIMEOUT = 20          # secondes sans aucune ligne reçue -> on coupe
+MAX_LINE = 128
+MAX_PLAIN_SCANCODE = 0x58    # au-delà, les codes évdev ne sont plus ceux de Windows
+
+# --------------------------------------------------------------------------
+# Table de correspondance : code Android -> scancode Windows (jeu 1)
+# --------------------------------------------------------------------------
+
+_LETTER_SC = {
+    "A": 0x1E, "B": 0x30, "C": 0x2E, "D": 0x20, "E": 0x12, "F": 0x21,
+    "G": 0x22, "H": 0x23, "I": 0x17, "J": 0x24, "K": 0x25, "L": 0x26,
+    "M": 0x32, "N": 0x31, "O": 0x18, "P": 0x19, "Q": 0x10, "R": 0x13,
+    "S": 0x1F, "T": 0x14, "U": 0x16, "V": 0x2F, "W": 0x11, "X": 0x2D,
+    "Y": 0x15, "Z": 0x2C,
+}
+
+
+def _build_keymap():
+    """Retourne {keycode_android: (scancode, étendue)}."""
+    m = {}
+    for i, ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):      # KEYCODE_A = 29
+        m[29 + i] = (_LETTER_SC[ch], False)
+    for d in range(10):                                          # KEYCODE_0 = 7
+        m[7 + d] = (0x0B if d == 0 else 0x01 + d, False)
+    for i in range(10):                                          # KEYCODE_F1 = 131
+        m[131 + i] = (0x3B + i, False)
+    m[141] = (0x57, False)                                       # F11
+    m[142] = (0x58, False)                                       # F12
+    for code, sc in zip(range(144, 154),                         # NUMPAD_0..9
+                        (0x52, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49)):
+        m[code] = (sc, False)
+    m.update({
+        55: (0x33, False),   # ,
+        56: (0x34, False),   # .
+        57: (0x38, False),   # Alt gauche
+        58: (0x38, True),    # Alt droit / AltGr
+        59: (0x2A, False),   # Maj gauche
+        60: (0x36, False),   # Maj droite
+        61: (0x0F, False),   # Tab
+        62: (0x39, False),   # Espace
+        66: (0x1C, False),   # Entrée
+        67: (0x0E, False),   # Retour arrière
+        68: (0x29, False),   # `
+        69: (0x0C, False),   # -
+        70: (0x0D, False),   # =
+        71: (0x1A, False),   # [
+        72: (0x1B, False),   # ]
+        73: (0x2B, False),   # \
+        74: (0x27, False),   # ;
+        75: (0x28, False),   # '
+        76: (0x35, False),   # /
+        82: (0x5D, True),    # touche Menu contextuel
+        92: (0x49, True),    # Page précédente
+        93: (0x51, True),    # Page suivante
+        19: (0x48, True),    # Haut
+        20: (0x50, True),    # Bas
+        21: (0x4B, True),    # Gauche
+        22: (0x4D, True),    # Droite
+        111: (0x01, False),  # Échap
+        112: (0x53, True),   # Suppr
+        113: (0x1D, False),  # Ctrl gauche
+        114: (0x1D, True),   # Ctrl droit
+        115: (0x3A, False),  # Verr. Maj
+        116: (0x46, False),  # Arrêt défil
+        117: (0x5B, True),   # Windows gauche
+        118: (0x5C, True),   # Windows droite
+        122: (0x47, True),   # Début
+        123: (0x4F, True),   # Fin
+        124: (0x52, True),   # Inser
+        143: (0x45, False),  # Verr. Num
+        154: (0x35, True),   # Pavé num /
+        155: (0x37, False),  # Pavé num *
+        156: (0x4A, False),  # Pavé num -
+        157: (0x4E, False),  # Pavé num +
+        158: (0x53, False),  # Pavé num .
+        159: (0x53, False),  # Pavé num , (traité comme .)
+        160: (0x1C, True),   # Pavé num Entrée
+    })
+    return m
+
+
+KEYMAP = _build_keymap()
+# Touches sans scancode simple : on passe par le code de touche virtuelle.
+VKMAP = {120: 0x2C,   # Impr. écran (VK_SNAPSHOT)
+         121: 0x13}   # Pause (VK_PAUSE)
+
+
+def resolve(keycode, scancode):
+    """Retourne ("sc", scancode, étendue) ou ("vk", vk, False), ou None."""
+    if keycode in VKMAP:
+        return ("vk", VKMAP[keycode], False)
+    entry = KEYMAP.get(keycode)
+    if entry is not None and entry[1]:
+        return ("sc", entry[0], True)            # touches étendues : table Android
+    if 0 < scancode <= MAX_PLAIN_SCANCODE:
+        return ("sc", scancode, False)           # position physique réelle (ISO, etc.)
+    if entry is not None:
+        return ("sc", entry[0], entry[1])
+    return None
+
+
+# --------------------------------------------------------------------------
+# Injection Windows (SendInput)
+# --------------------------------------------------------------------------
+
+INPUT_KEYBOARD = 1
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
+
+_ULONG_PTR = ctypes.c_size_t
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", ctypes.c_uint16), ("wScan", ctypes.c_uint16),
+                ("dwFlags", ctypes.c_uint32), ("time", ctypes.c_uint32),
+                ("dwExtraInfo", _ULONG_PTR)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", ctypes.c_int32), ("dy", ctypes.c_int32),
+                ("mouseData", ctypes.c_uint32), ("dwFlags", ctypes.c_uint32),
+                ("time", ctypes.c_uint32), ("dwExtraInfo", _ULONG_PTR)]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", ctypes.c_uint32), ("wParamL", ctypes.c_uint16),
+                ("wParamH", ctypes.c_uint16)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", ctypes.c_uint32), ("u", _INPUTUNION)]
+
+
+class BaseInjector:
+    """Mémorise les touches enfoncées pour pouvoir toutes les relâcher."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._down = set()
+
+    def _emit(self, key, down):
+        raise NotImplementedError
+
+    def key(self, keycode, scancode, down):
+        key = resolve(keycode, scancode)
+        if key is None:
+            return False
+        with self._lock:
+            if down:
+                self._down.add(key)
+            else:
+                self._down.discard(key)
+            self._emit(key, down)
+        return True
+
+    def release_all(self):
+        with self._lock:
+            for key in list(self._down):
+                self._emit(key, False)
+            self._down.clear()
+
+
+class WindowsInjector(BaseInjector):
+    def __init__(self):
+        super().__init__()
+        self._send = ctypes.windll.user32.SendInput
+        self._send.argtypes = (ctypes.c_uint, ctypes.POINTER(INPUT), ctypes.c_int)
+        self._send.restype = ctypes.c_uint
+
+    def _emit(self, key, down):
+        kind, code, ext = key
+        flags = 0 if down else KEYEVENTF_KEYUP
+        ki = KEYBDINPUT(0, 0, 0, 0, 0)
+        if kind == "sc":
+            ki.wScan = code
+            flags |= KEYEVENTF_SCANCODE
+            if ext:
+                flags |= KEYEVENTF_EXTENDEDKEY
+        else:
+            ki.wVk = code
+        ki.dwFlags = flags
+        inp = INPUT(type=INPUT_KEYBOARD)
+        inp.ki = ki
+        self._send(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+
+class DryRunInjector(BaseInjector):
+    """N'injecte rien : affiche (ou enregistre) ce qui serait envoyé."""
+
+    def __init__(self, quiet=False):
+        super().__init__()
+        self.events = []
+        self.quiet = quiet
+
+    def _emit(self, key, down):
+        self.events.append((key, down))
+        if not self.quiet:
+            kind, code, ext = key
+            print("  %s %s=0x%02X%s" % ("BAS " if down else "HAUT", kind, code,
+                                       " (étendue)" if ext else ""))
+
+
+# --------------------------------------------------------------------------
+# Serveur TCP
+# --------------------------------------------------------------------------
+
+_fail_lock = threading.Lock()       # sérialise les échecs d'authentification
+_session_lock = threading.Lock()    # un seul téléphone à la fois
+
+
+def _log(msg):
+    print(time.strftime("[%H:%M:%S] ") + msg, flush=True)
+
+
+def handle_client(conn, addr, pin, injector, verbose=True):
+    conn.settimeout(SOCKET_TIMEOUT)
+    try:
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    reader = conn.makefile("rb")
+    have_session = False
+    try:
+        line = reader.readline(MAX_LINE).decode("utf-8", "replace").strip()
+        cmd, _, given = line.partition(" ")
+        if cmd != "AUTH" or not hmac.compare_digest(given.encode(), pin.encode()):
+            with _fail_lock:                 # ~1 essai/seconde au maximum
+                time.sleep(1.0)
+            conn.sendall(b"NO\n")
+            if verbose:
+                _log("Code refusé depuis %s" % addr[0])
+            return
+        if not _session_lock.acquire(blocking=False):
+            conn.sendall(b"BUSY\n")
+            return
+        have_session = True
+        conn.sendall(b"OK\n")
+        if verbose:
+            _log("Téléphone connecté : %s" % addr[0])
+        while True:
+            raw = reader.readline(MAX_LINE)
+            if not raw:
+                break
+            parts = raw.decode("utf-8", "replace").split()
+            if not parts:
+                continue
+            op = parts[0]
+            if op in ("D", "U") and len(parts) >= 2:
+                try:
+                    keycode = int(parts[1])
+                    scancode = int(parts[2]) if len(parts) > 2 else 0
+                except ValueError:
+                    continue
+                injector.key(keycode, scancode, op == "D")
+            elif op == "P":
+                conn.sendall(b"P\n")
+            elif op == "R":
+                injector.release_all()
+    except (OSError, socket.timeout):
+        pass
+    finally:
+        if have_session:
+            injector.release_all()           # jamais de touche bloquée
+            _session_lock.release()
+            if verbose:
+                _log("Téléphone déconnecté")
+        try:
+            reader.close()
+            conn.close()
+        except OSError:
+            pass
+
+
+def make_server(host, port):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, port))
+    srv.listen(5)
+    return srv
+
+
+def serve_forever(srv, pin, injector, verbose=True):
+    while True:
+        try:
+            conn, addr = srv.accept()
+        except OSError:
+            return
+        threading.Thread(target=handle_client, args=(conn, addr, pin, injector, verbose),
+                         daemon=True).start()
+
+
+# --------------------------------------------------------------------------
+# Utilitaires de démarrage
+# --------------------------------------------------------------------------
+
+def app_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def load_or_create_pin(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            pin = f.read().strip()
+        if pin:
+            return pin
+    except OSError:
+        pass
+    pin = "%08d" % secrets.randbelow(10 ** 8)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(pin + "\n")
+    except OSError:
+        pass
+    return pin
+
+
+def local_ips():
+    ips = []
+    try:                                    # IP de l'interface qui sort vers le réseau
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))    # aucun paquet n'est réellement envoyé
+        ips.append(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ip not in ips and not ip.startswith("127."):
+                ips.append(ip)
+    except OSError:
+        pass
+    return [ip for ip in ips if not ip.startswith("127.") and ip != "0.0.0.0"]
+
+
+def disable_quickedit():
+    """Évite que le clic dans la console ne fige le programme (et les touches)."""
+    try:
+        k32 = ctypes.windll.kernel32
+        handle = k32.GetStdHandle(-10)               # STD_INPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if k32.GetConsoleMode(handle, ctypes.byref(mode)):
+            new_mode = (mode.value & ~0x0040) | 0x0080   # sans QUICK_EDIT, avec EXTENDED
+            k32.SetConsoleMode(handle, new_mode)
+    except Exception:
+        pass
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="KB Relay - récepteur de touches pour Windows")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--pin", help="code d'accès (sinon lu/créé dans pin.txt)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="n'injecte rien, affiche les touches reçues (test)")
+    args = ap.parse_args(argv)
+
+    on_windows = sys.platform == "win32"
+    dry = args.dry_run or not on_windows
+    if on_windows:
+        disable_quickedit()
+    pin = args.pin or load_or_create_pin(os.path.join(app_dir(), "pin.txt"))
+    injector = DryRunInjector() if dry else WindowsInjector()
+
+    try:
+        srv = make_server("0.0.0.0", args.port)
+    except OSError as e:
+        print("Impossible d'ouvrir le port %d : %s" % (args.port, e))
+        input("Appuie sur Entrée pour quitter...") if on_windows else None
+        return 1
+
+    print("=" * 52)
+    print(" KB Relay - récepteur" + ("  [MODE TEST : rien n'est injecté]" if dry else ""))
+    print("=" * 52)
+    ips = local_ips()
+    print(" Adresse IP de ce PC : " + (", ".join(ips) if ips else "(introuvable)"))
+    print(" Port                : %d" % args.port)
+    print(" Code d'accès        : %s" % pin)
+    print(" (à saisir dans l'app Android ; le code est gardé dans pin.txt)")
+    print("=" * 52)
+    print(" En attente du téléphone... (Ctrl+C pour quitter)\n", flush=True)
+    try:
+        serve_forever(srv, pin, injector)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        injector.release_all()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

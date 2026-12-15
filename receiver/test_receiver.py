@@ -49,6 +49,45 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(len(sc), len(set(sc)))
 
 
+class BuildInputTests(unittest.TestCase):
+    FLAGS_UP, EXT, SCAN = r.KEYEVENTF_KEYUP, r.KEYEVENTF_EXTENDEDKEY, r.KEYEVENTF_SCANCODE
+
+    @staticmethod
+    def fake_map(sc):
+        # AZERTY simulé : 0x10 -> 'A' (0x41) ; flèche haut étendue -> VK_UP ; 0x1D -> VK_LCONTROL
+        return {0x10: 0x41, 0xE048: 0x26, 0x2A: 0xA0}.get(sc, 0)
+
+    def test_scan_mode_unchanged(self):
+        self.assertEqual(r.build_key_input(("sc", 0x10, False), True, "scan", self.fake_map),
+                         (0, 0x10, self.SCAN))
+        self.assertEqual(r.build_key_input(("sc", 0x48, True), False, "scan", self.fake_map),
+                         (0, 0x48, self.SCAN | self.EXT | self.FLAGS_UP))
+
+    def test_both_mode_sends_vk_and_scan_without_scancode_flag(self):
+        self.assertEqual(r.build_key_input(("sc", 0x10, False), True, "both", self.fake_map),
+                         (0x41, 0x10, 0))
+        self.assertEqual(r.build_key_input(("sc", 0x10, False), False, "both", self.fake_map),
+                         (0x41, 0x10, self.FLAGS_UP))
+        self.assertEqual(r.build_key_input(("sc", 0x2A, False), True, "both", self.fake_map),
+                         (0xA0, 0x2A, 0))
+
+    def test_both_mode_extended_key_uses_e0_prefix(self):
+        self.assertEqual(r.build_key_input(("sc", 0x48, True), True, "both", self.fake_map),
+                         (0x26, 0x48, self.EXT))
+
+    def test_both_mode_numpad_keeps_scancode_path(self):
+        self.assertEqual(r.build_key_input(("sc", 0x4F, False), True, "both", self.fake_map),
+                         (0, 0x4F, self.SCAN))
+
+    def test_both_mode_unknown_vk_falls_back_to_scan(self):
+        self.assertEqual(r.build_key_input(("sc", 0x56, False), True, "both", self.fake_map),
+                         (0, 0x56, self.SCAN))
+
+    def test_vk_keys(self):
+        self.assertEqual(r.build_key_input(("vk", 0x2C, False), True, "both", self.fake_map),
+                         (0x2C, 0, 0))
+
+
 class StructTests(unittest.TestCase):
     def test_input_struct_size_matches_windows(self):
         expected = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28

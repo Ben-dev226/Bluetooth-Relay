@@ -70,6 +70,12 @@ Les touches sont envoyées par **position physique** : c'est Windows qui appliqu
 (AZERTY, QWERTY…). Règle simplement la langue du clavier dans Windows comme pour un
 clavier branché normalement. Le réglage de disposition du clavier dans Android n'a pas d'effet.
 
+## Si le clavier ne tape pas dans une machine virtuelle (VMware...)
+
+Le programme envoie par défaut la touche virtuelle **et** le scancode, comme un vrai clavier
+(`--mode both`). Si ça pose problème ailleurs, lance-le avec l'ancien mode :
+`kb-receiver.exe --mode scan` (dans l'invite de commandes, dans son dossier).
+
 ## Démarrage automatique sur le PC (facultatif)
 
 Touches `Windows + R`, tape `shell:startup`, puis place-y un raccourci vers `kb-receiver.exe`.

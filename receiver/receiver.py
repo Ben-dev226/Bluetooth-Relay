@@ -195,27 +195,55 @@ class BaseInjector:
             self._down.clear()
 
 
+MAPVK_VSC_TO_VK_EX = 3
+MODES = ("both", "scan")
+
+
+def build_key_input(key, down, mode, map_vk):
+    """Calcule (wVk, wScan, dwFlags) pour SendInput.
+
+    mode "scan" : scancode seul (position physique ; Windows déduit la touche).
+    mode "both" : code de touche virtuelle ET scancode, comme le fait un vrai
+                  clavier. Nécessaire pour certains logiciels (VMware) qui lisent
+                  le code de touche et ignorent les événements « scancode seul ».
+    map_vk(scancode_avec_préfixe) -> code de touche virtuelle (0 si inconnu).
+    """
+    kind, code, ext = key
+    up = 0 if down else KEYEVENTF_KEYUP
+    if kind == "vk":
+        return code, 0, up
+    scan_only = (0, code, up | KEYEVENTF_SCANCODE | (KEYEVENTF_EXTENDEDKEY if ext else 0))
+    if mode == "scan":
+        return scan_only
+    # Pavé numérique (0x47-0x53, hors extension) : MapVirtualKey renverrait les
+    # touches de curseur (Début, Haut...), ce qui casserait les chiffres.
+    if not ext and 0x47 <= code <= 0x53:
+        return scan_only
+    vk = map_vk(code | (0xE000 if ext else 0))
+    if not vk:
+        return scan_only
+    return vk, code, up | (KEYEVENTF_EXTENDEDKEY if ext else 0)
+
+
 class WindowsInjector(BaseInjector):
-    def __init__(self):
+    def __init__(self, mode="both"):
         super().__init__()
-        self._send = ctypes.windll.user32.SendInput
+        self.mode = mode
+        user32 = ctypes.windll.user32
+        self._send = user32.SendInput
         self._send.argtypes = (ctypes.c_uint, ctypes.POINTER(INPUT), ctypes.c_int)
         self._send.restype = ctypes.c_uint
+        self._map = user32.MapVirtualKeyW
+        self._map.argtypes = (ctypes.c_uint, ctypes.c_uint)
+        self._map.restype = ctypes.c_uint
+
+    def _map_vk(self, scancode):
+        return self._map(scancode, MAPVK_VSC_TO_VK_EX)
 
     def _emit(self, key, down):
-        kind, code, ext = key
-        flags = 0 if down else KEYEVENTF_KEYUP
-        ki = KEYBDINPUT(0, 0, 0, 0, 0)
-        if kind == "sc":
-            ki.wScan = code
-            flags |= KEYEVENTF_SCANCODE
-            if ext:
-                flags |= KEYEVENTF_EXTENDEDKEY
-        else:
-            ki.wVk = code
-        ki.dwFlags = flags
+        vk, scan, flags = build_key_input(key, down, self.mode, self._map_vk)
         inp = INPUT(type=INPUT_KEYBOARD)
-        inp.ki = ki
+        inp.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
         self._send(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
 
@@ -386,6 +414,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="KB Relay - récepteur de touches pour Windows")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--pin", help="code d'accès (sinon lu/créé dans pin.txt)")
+    ap.add_argument("--mode", choices=MODES, default="both",
+                    help="both (défaut) : touche virtuelle + scancode ; "
+                         "scan : scancode seul (ancien comportement)")
     ap.add_argument("--dry-run", action="store_true",
                     help="n'injecte rien, affiche les touches reçues (test)")
     args = ap.parse_args(argv)
@@ -395,7 +426,7 @@ def main(argv=None):
     if on_windows:
         disable_quickedit()
     pin = args.pin or load_or_create_pin(os.path.join(app_dir(), "pin.txt"))
-    injector = DryRunInjector() if dry else WindowsInjector()
+    injector = DryRunInjector() if dry else WindowsInjector(args.mode)
 
     try:
         srv = make_server("0.0.0.0", args.port)
@@ -410,6 +441,8 @@ def main(argv=None):
     ips = local_ips()
     print(" Adresse IP de ce PC : " + (", ".join(ips) if ips else "(introuvable)"))
     print(" Port                : %d" % args.port)
+    if not dry:
+        print(" Mode d'injection    : %s" % args.mode)
     print(" Code d'accès        : %s" % pin)
     print(" (à saisir dans l'app Android ; le code est gardé dans pin.txt)")
     print("=" * 52)

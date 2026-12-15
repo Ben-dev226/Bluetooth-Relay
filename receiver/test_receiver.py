@@ -88,6 +88,38 @@ class BuildInputTests(unittest.TestCase):
                          (0x2C, 0, 0))
 
 
+class LinuxTests(unittest.TestCase):
+    def test_evdev_code_prefers_scancode(self):
+        self.assertEqual(r.evdev_code(19, 103), 103)        # Haut
+        self.assertEqual(r.evdev_code(45, 16), 16)          # touche physique Q
+
+    def test_evdev_code_fallback_table(self):
+        self.assertEqual(r.evdev_code(29, 0), 0x1E)          # A
+        self.assertEqual(r.evdev_code(19, 0), 103)           # Haut (étendue)
+        self.assertEqual(r.evdev_code(160, 0), 96)           # Entrée du pavé num
+        self.assertIsNone(r.evdev_code(999, 0))
+
+    def test_uinput_events_written(self):
+        import struct as st
+        rd, wr = os.pipe()
+        inj = r.LinuxInjector(fd=wr)
+        inj.key(59, 42, True)
+        inj.key(29, 30, True)
+        inj.release_all()
+        os.close(wr)
+        data = os.read(rd, 4096)
+        size = st.calcsize("llHHi")
+        evs = [st.unpack("llHHi", data[i:i + size])[2:] for i in range(0, len(data), size)]
+        self.assertEqual(evs[:4], [(1, 42, 1), (0, 0, 0), (1, 30, 1), (0, 0, 0)])
+        released = {e[1] for e in evs[4:] if e[0] == 1 and e[2] == 0}
+        self.assertEqual(released, {42, 30})
+
+    def test_uinput_struct_sizes(self):
+        import struct as st
+        self.assertEqual(st.calcsize("HHHH80sI"), 92)         # 0x5C dans UI_DEV_SETUP
+        self.assertEqual(st.calcsize("llHHi"), 24 if st.calcsize("l") == 8 else 16)
+
+
 class StructTests(unittest.TestCase):
     def test_input_struct_size_matches_windows(self):
         expected = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28

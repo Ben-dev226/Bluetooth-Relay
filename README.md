@@ -76,6 +76,18 @@ Le programme envoie par défaut la touche virtuelle **et** le scancode, comme un
 (`--mode both`). Si ça pose problème ailleurs, lance-le avec l'ancien mode :
 `kb-receiver.exe --mode scan` (dans l'invite de commandes, dans son dossier).
 
+## Envoyer le clavier directement dans une VM Linux (Kali...)
+
+`receiver/receiver.py` fonctionne aussi sous Linux (il crée un clavier virtuel avec uinput).
+
+1. Mets la carte réseau de la VM en **Bridged** (pontée) pour qu'elle ait sa propre IP sur ton Wi-Fi.
+2. Dans la VM : `sudo python3 receiver.py` (Python 3 suffit, rien à installer).
+   Il affiche l'IP de la VM, le port et un code.
+3. Dans l'app Android : mets l'IP de la VM et son code, puis Enregistrer.
+   Pour revenir au PC Windows, remets l'IP et le code du PC.
+
+La disposition du clavier (AZERTY...) est celle de Linux : `setxkbmap fr`.
+
 ## Démarrage automatique sur le PC (facultatif)
 
 Touches `Windows + R`, tape `shell:startup`, puis place-y un raccourci vers `kb-receiver.exe`.

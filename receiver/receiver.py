@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""KB Relay - récepteur Windows.
+"""KB Relay - récepteur (Windows ; Linux avec sudo).
 
 Reçoit par Wi-Fi (TCP) les touches envoyées par l'app Android KB Relay et les
 injecte dans Windows avec SendInput, exactement comme un vrai clavier.
@@ -22,6 +22,7 @@ import hmac
 import os
 import secrets
 import socket
+import struct
 import sys
 import threading
 import time
@@ -247,6 +248,82 @@ class WindowsInjector(BaseInjector):
         self._send(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
 
+# --------------------------------------------------------------------------
+# Injection Linux (uinput) : pour une VM Kali/Linux ou un PC Linux
+# --------------------------------------------------------------------------
+
+EV_SYN, EV_KEY = 0, 1
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_DEV_SETUP = 0x405C5503
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+# Touches étendues : scancode Windows -> code evdev (secours si le scancode manque)
+_EXT_TO_EVDEV = {0x48: 103, 0x50: 108, 0x4B: 105, 0x4D: 106, 0x49: 104, 0x51: 109,
+                 0x53: 111, 0x52: 110, 0x47: 102, 0x4F: 107, 0x1D: 97, 0x38: 100,
+                 0x5B: 125, 0x5C: 126, 0x5D: 127, 0x35: 98, 0x1C: 96}
+
+
+def evdev_code(keycode, scancode):
+    """Code evdev Linux. Le scancode envoyé par Android EST déjà un code evdev."""
+    if 0 < scancode < 256:
+        return scancode
+    entry = KEYMAP.get(keycode)
+    if entry is None:
+        return None
+    sc, ext = entry
+    return _EXT_TO_EVDEV.get(sc) if ext else sc
+
+
+class LinuxInjector(BaseInjector):
+    """Crée un clavier virtuel via /dev/uinput (il faut être root : sudo)."""
+
+    def __init__(self, fd=None):
+        super().__init__()
+        self._own = fd is None
+        if fd is None:
+            import fcntl
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+            for code in range(1, 256):
+                fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+            name = b"KB Relay".ljust(80, b"\0")
+            fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack("HHHH80sI", 3, 0x1209, 0x4B42, 1, name, 0))
+            fcntl.ioctl(fd, UI_DEV_CREATE)
+            time.sleep(0.5)                 # laisse le système détecter le clavier
+        self.fd = fd
+
+    def _write(self, etype, code, value):
+        os.write(self.fd, struct.pack("llHHi", 0, 0, etype, code, value))
+
+    def _emit(self, key, down):
+        self._write(EV_KEY, key[1], 1 if down else 0)
+        self._write(EV_SYN, 0, 0)
+
+    def key(self, keycode, scancode, down):
+        code = evdev_code(keycode, scancode)
+        if code is None:
+            return False
+        key = ("ev", code, False)
+        with self._lock:
+            if down:
+                self._down.add(key)
+            else:
+                self._down.discard(key)
+            self._emit(key, down)
+        return True
+
+    def close(self):
+        self.release_all()
+        if self._own:
+            try:
+                import fcntl
+                fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+                os.close(self.fd)
+            except OSError:
+                pass
+
+
 class DryRunInjector(BaseInjector):
     """N'injecte rien : affiche (ou enregistre) ce qui serait envoyé."""
 
@@ -422,11 +499,22 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     on_windows = sys.platform == "win32"
-    dry = args.dry_run or not on_windows
+    on_linux = sys.platform.startswith("linux")
+    dry = args.dry_run or not (on_windows or on_linux)
     if on_windows:
         disable_quickedit()
     pin = args.pin or load_or_create_pin(os.path.join(app_dir(), "pin.txt"))
-    injector = DryRunInjector() if dry else WindowsInjector(args.mode)
+    if dry:
+        injector = DryRunInjector()
+    elif on_windows:
+        injector = WindowsInjector(args.mode)
+    else:
+        try:
+            injector = LinuxInjector()
+        except OSError as e:
+            print("Impossible de créer le clavier virtuel (%s)." % e)
+            print("Lance avec les droits root : sudo python3 receiver.py")
+            return 1
 
     try:
         srv = make_server("0.0.0.0", args.port)
@@ -441,7 +529,7 @@ def main(argv=None):
     ips = local_ips()
     print(" Adresse IP de ce PC : " + (", ".join(ips) if ips else "(introuvable)"))
     print(" Port                : %d" % args.port)
-    if not dry:
+    if on_windows and not dry:
         print(" Mode d'injection    : %s" % args.mode)
     print(" Code d'accès        : %s" % pin)
     print(" (à saisir dans l'app Android ; le code est gardé dans pin.txt)")
@@ -452,7 +540,10 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     finally:
-        injector.release_all()
+        if hasattr(injector, "close"):
+            injector.close()
+        else:
+            injector.release_all()
     return 0
 
 
